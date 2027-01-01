@@ -16,7 +16,7 @@ The Java launcher class is `com.dvidearts.crusadeofdestiny.CrusadeOfDestiny`:
 | Home | `getDir("home", 0).getAbsolutePath()` (app-private internal directory) | `CrusadeOfDestiny.createHomeDirectory()` |
 | Pack | `/sdcard/Android/data/com.dvidearts.crusadeofdestiny`; if directory creation fails, falls back to `getCacheDir()` | `CrusadeOfDestiny.extractMainPack()` |
 
-`createAsync()` creates cache and home directories, handles the main pack, then extracts additional assets before calling `onStartEngine()`. `onStartEngine()` passes cache, home, and pack paths to `S3DSurfaceView`; `S3DRenderer` calls native `engineSetDirectories(cache, home, pack)`. These are engine directories; the APK does not itself identify which directory the game ultimately chooses for each save category. Native `S3DClient_SetSaveDirectory` and SystemInfo save-directory accessors are present in the library, but no call site mapping them to one of the Java paths is established here.
+`createAsync()` creates cache and home directories, handles the main pack, then extracts additional assets before calling `onStartEngine()`. `onStartEngine()` passes cache, home, and pack paths to `S3DSurfaceView`; `S3DRenderer` calls native `engineSetDirectories(cache, home, pack)`. Native save resolution is now confirmed to go through `SystemInfo::GetSaveDirectory(0)`. The APK does not prove what runtime value is returned for that root; see the native analysis below.
 
 ## Save-related implementation
 
@@ -36,7 +36,7 @@ These names are exported from `original.apk!/lib/arm64-v8a/libS3DClient.so`. The
 
 **Confirmed at engine API level:** The native engine has named “environment” save/load/delete operations, plus separate environment-variable save/load operations. Callback setter symbols exist for save, load, existence, find, and delete. `GamePlayerFileSave` accepts a `GamePlayer`, a string, a buffer, and callback context, indicating a native file-save callback path that handles buffer data.
 
-**Unknown from this APK inspection:** The shipped game’s exact save triggers (autosave/checkpoint/menu), actual callback wiring at runtime, concrete file names/extensions, atomicity, and whether clear/delete remove one file or a group. The exported symbols show capability, not execution. No save file is bundled as a standalone APK entry, and the game’s runtime-created files are unavailable for examination.
+**Still unknown from static APK inspection:** The shipped game's user-facing save triggers (autosave/checkpoint/menu), the actual SavePath option value on a running installation, concrete named environment values/slot count, atomicity, and the complete semantics of the two delete attempts. The runtime-created user files are unavailable for examination.
 
 ## Native library involvement
 
@@ -44,9 +44,9 @@ These names are exported from `original.apk!/lib/arm64-v8a/libS3DClient.so`. The
 
 ## Format and slots
 
-**Confirmed only at a high level:** The native API models saves as named player “environments”; the API includes environment name/title/description, variable counts/names, status/result, and find/existence operations. The native binary also exports generic resource serialization methods such as `Resource::OpenForSaveAndSaveHeader`, `Resource::OpenForLoadAndCheckHeader`, and `File::OpenForSave`.
+**Confirmed:** Environment saves are named and use a `.sts` file path derived from the environment name. The native serializer creates an XML representation and writes its ZLIB-compressed bytes. The API exposes environment name/title/description, variables, statuses/results, and find/existence methods.
 
-**Not established:** No concrete save extension, header bytes/version, encoding, compression/encryption, serialization schema, slot count, slot numbering, filename template, or directory layout can be proven from the available evidence. Names like `environment` and the generic serialization exports are insufficient to assert a specific on-disk format or slot structure. Confirming those details requires runtime-created save files and/or deeper native disassembly plus the game script/content that invokes the API.
+**Still not established:** Exact concrete filenames (the environment name is runtime input), slot count/ordering, XML schema details, ZLIB wrapper/options, extra header/checksum, encryption, and whether all shipped game saves use this environment path. Runtime-created bytes are needed to validate the complete format.
 
 ## Source map
 
@@ -99,9 +99,9 @@ These addresses are in `original.apk!/lib/arm64-v8a/libS3DClient.so`. Related ca
 
 The string table provides local-operation diagnostics at `.rodata` VAs `0x7db868` through `0x7db9c8`: “Failed to compress local player environment %s.”, “Wrote local player environment %s.”, “Failed to write local player environment %s.”, “Deleted local player environment %s.”, “Load local player environment from old location : %s.”, “Failed to load local player environment %s.”, “Corrupted local player environment %s.”, and “Loaded local player environment %s.”. Together with the `SavePreBuildPlayerEnvironmentToFile` and `LoadPlayerEnvironmentFromFile` symbols, this confirms the engine has a local environment save/load path that includes compression and file I/O outcomes. The exact compression algorithm and serialized bytes remain unknown.
 
-`GamePlayer::SaveEnvironment` has native call references in the library at `0x329918` and `0x39a574`; `LoadEnvironment` at `0x41fb4c` and `0x4209d4`; and `DeleteEnvironment` at `0x6c5684`. Those references establish native callers, but the APK's stripped/non-complete local symbol information does not identify a trustworthy source-level caller at each address. The callback setters and adapters are present, but no proven registration/call chain from Crusade of Destiny's startup or game content to the local helpers was recovered. Do not treat the helpers as proof that this particular shipped game invokes them.
+`GamePlayer::SaveEnvironment` has native call references in the library at `0x329918` and `0x39a574`; `LoadEnvironment` at `0x41fb4c` and `0x4209d4`; and `DeleteEnvironment` at `0x6c5684`. Additional call-site decoding below identifies the script API callers and the native `GameManager::InitGame` callback registration path. This confirms the engine's loaded-game path, but does not prove which script API the opaque game pack invokes.
 
-`GamePlayerFileSave` is exported at `0x54e954` (44 bytes), and `Game::SetPlayerFileSaveCallback` is at `0x42b6dc`. Their existence confirms a buffer-oriented callback hook, but this pass did not establish that the hook is installed by the game or that it is the local environment-file writer.
+`GamePlayerFileSave` is exported at `0x54e954` (44 bytes), and `Game::SetPlayerFileSaveCallback` is at `0x42b6dc`. The latest native call-site pass confirms `GameManager::InitGame` registers this callback; `GameManager::SaveGamePlayerFile` is a separate buffer writer from the compressed `.sts` environment path.
 
 ### File layout and serialization
 
@@ -115,11 +115,121 @@ The APK contains one game asset, `assets/S3DMain.smf` (57,643,370 bytes), plus n
 
 ## What is still needed to establish the exact mechanism
 
-Static evidence is enough to establish a native local player-environment persistence implementation, but not that the shipped game reaches it or which actual Android directory it uses. To establish the complete mechanism without guessing, the next evidence should be:
+Static evidence now establishes the native callback registration, `.sts` path formula, XML/ZLIB serialization, and local read/write/delete helpers. It still does not establish the resolved directory on a running installation, actual game-script triggers, concrete user-facing slot names/count, or legacy file naming. To establish those remaining details without guessing, the next evidence should be:
 
-1. A runtime trace on the original APK that records calls to `S3DClient_SetSaveDirectory`, `SystemInfo::SetSaveDirectory`/`GetSaveDirectory`, callback setter functions, and the `GamePlayer` save/load/delete functions, with arguments and resolved paths.
+1. A runtime trace on a clean test installation that records `OptionsManager::Load`'s `SavePath`/`UserHomeRelative` values, calls to `SystemInfo::SetSaveDirectory`/`GetSaveDirectory(0)`, and actual resolved file paths. The callback registration path is statically established; runtime tracing should verify it executes for this APK build.
 2. A before/after filesystem capture while creating, loading, and deleting a save, including file names, directory, sizes, and raw bytes. Include at least two independently named saves if the UI supports them.
-3. A native disassembly/decompiler view of the local helper functions and startup/config path resolver, or equivalent instrumentation, to identify the local callback wiring, filename construction, compression/header, and fallback/migration logic.
+3. Runtime evidence or further native analysis of the legacy load/delete names and the precise Android Kernel path field mapping. The primary filename construction and ZLIB/XML pipeline are already statically established.
 4. If save triggers must be attributed to game content, a parser for the `.smf` pack that can list/extract scripts/configuration, followed by references/call sites for the save APIs.
 
 Until that evidence is available, redirecting storage or changing save files would risk choosing the wrong directory or breaking the engine's private serialization contract.
+
+## Native call and path trace (latest static pass)
+
+The native library was extracted read-only from the APK to `/tmp/libS3DClient.so` for analysis. Its SHA-256 is `aae6e173731b6d28056511390beb370c596d2335cce74fdbc9303ee153238b86`. `readelf -h` identifies ELF64, little-endian, AArch64, shared object. Evidence below is based on `readelf -Ws`, `readelf -rW`, `strings -t x`, and AArch64 branch/address decoding of the original ELF bytes. ELF addresses are virtual addresses; direct-call sites are reported separately.
+
+### Directory resolution
+
+**CONFIRMED — engine resolver:** `SystemInfo::GetSaveDirectory(int)` is at `0x524d8c` (112 bytes). The environment save/load/delete helpers call it with selector `0`:
+
+- Save path construction: `SavePreBuildPlayerEnvironmentToFile` call at `0x54eb10`.
+- Load path construction: `LoadPlayerEnvironmentFromFile` calls at `0x54f110`, `0x54f244`, and `0x54f8f4`.
+- Delete path construction: `DeleteGamePlayerEnvironment` calls at `0x54eda4` and `0x54ee30`.
+- Generic player-file save: `SaveGamePlayerFile` call at `0x54f040`.
+
+`GetSaveDirectory(0)` first checks the `sOverriddenSaveDirectory` global (GOT slot `0x98ef30`, resolving to object `0xc6dba0`). If that string is non-empty, it returns the override. If it is empty, the function obtains a string member at `Kernel::GetInstance() + 0x58` and appends the literal `Saves/` (`.rodata` VA `0x7daaf0`). Thus the **CONFIRMED native fallback formula** is `Kernel[+0x58] + "Saves/"`; the user data file is then appended by the caller. The symbol `SystemInfo::GetUserHomeDirectory()` (`0x524ef8`) separately builds a home path using a Kernel string and the literal `HOME/` (`0x7dab08`).
+
+**INFERRED mapping:** The Kernel string used by `GetSaveDirectory(0)` is likely based on the Java-provided home/engine path. Java supplies the `getDir("home", 0)` absolute path through `engineSetDirectories`, and native startup has a `SystemInfo::SetEngineDirectory` path. The static pass did not fully resolve which Java argument populates `Kernel[+0x58]`; do not treat `getDir("home",0) + "/Saves/"` as a confirmed complete runtime path until a trace or filesystem capture verifies it.
+
+**CONFIRMED — override sources:**
+
+- `S3DClient_SetSaveDirectory` at `0x20bf98` takes a C string, constructs an engine `String`, calls `SystemInfo::SetSaveDirectory(path, false)` at `0x20bfbc`, then calls `GetSaveDirectory(0)` and logs `Using custom Save directory: %s`. This export does more than merely store a string: its internal call path applies the SystemInfo setter and reads back selector 0. There is no Java declaration and no internal call site to this exported C wrapper in the scanned APK code.
+- `OptionsManager::Load` at `0x6b5c74` references the config keys `UserHomeRelative` (string VA `0x84b9e8`) and `SavePath` (VA `0x84ba10`), then calls `SystemInfo::SetSaveDirectory` at callsite `0x6b6464`. It also reads `SavesPath` at `0x6b679c`; the exact effect of that separate key on player-environment files is not established.
+- `SystemInfo::SetSaveDirectory(String const&, bool)` is at `0x524a00`. Its `bool` controls path handling: the true branch calls `GetUserHomeDirectory()` and joins the supplied path to that base; the false branch runs `FileUtils::ConvertToValidDirectoryName` on the supplied path. The C export passes false. `OptionsManager::Load` passes the value it reads from `UserHomeRelative`.
+- Direct PLT cross-references to `SystemInfo::SetSaveDirectory` are the C wrapper call at `0x20bfbc` and the options loader call at `0x6b6464`. This confirms config processing can set the save root. It does not prove which config values are present or loaded on a particular device.
+
+### Callback registration and call relationships
+
+**CONFIRMED static path:** Native `ClientEngine::LoadPackFile` has calls to `GameManager::InitGame` at `0x552904` and `0x5529d8`; `GameManager::InitGame` is at `0x549770` (588 bytes). Inside it, the following callback setters receive function pointers from GLOB_DAT slots and the manager context:
+
+| Registration site | Setter | Function pointer supplied (GLOB_DAT → target) |
+|---:|---|---|
+| `0x54979c` | `Game::SetPlayerEnvironmentSaveCallback` | `0x98d3e0` → `GamePlayerEnvironmentSave` at `0x54e890` |
+| `0x5497b0` | `Game::SetPlayerEnvironmentLoadCallback` | `0x98a858` → `GamePlayerEnvironmentLoad` at `0x54e86c` |
+| `0x5497c4` | `Game::SetPlayerEnvironmentDeleteCallback` | `0x98d148` → `GamePlayerEnvironmentDelete` at `0x54e90c` |
+| `0x5497d8` | `Game::SetPlayerEnvironmentVariableSaveCallback` | `0x98e798` → `GamePlayerEnvironmentSaveVariable` at `0x54e8e0` |
+| `0x5497ec` | `Game::SetPlayerEnvironmentVariableLoadCallback` | `0x98d948` → `GamePlayerEnvironmentLoadVariable` at `0x54e8b4` |
+| `0x549800` | `Game::SetPlayerFileSaveCallback` | `0x98bf08` → `GamePlayerFileSave` at `0x54e954` |
+
+The adapters tail-branch to these manager methods:
+
+```text
+GamePlayer::SaveEnvironment(bool)
+  -> registered GamePlayerEnvironmentSave
+  -> GameManager::SendGamePlayerEnvironment (0x550930)
+       -> MessageBuilder::BuildGamePlayerEnvironmentSave_XML (callsite 0x5509c0)
+       -> SavePreBuildPlayerEnvironmentToFile (callsite 0x550a20)
+       -> HTTP POST work later in the same method
+
+GamePlayer::LoadEnvironment(name)
+  -> registered GamePlayerEnvironmentLoad
+  -> GameManager::GetGamePlayerEnvironment (0x54fb5c)
+       -> LoadPlayerEnvironmentFromFile (callsite 0x54fd3c)
+
+GamePlayer::DeleteEnvironment(name)
+  -> registered GamePlayerEnvironmentDelete
+  -> GameManager::DeleteGamePlayerEnvironment (0x54ed14)
+
+Environment-variable save/load
+  -> registered variable adapters
+  -> SendGamePlayerEnvironmentVariable (0x550f50) /
+     GetGamePlayerEnvironmentVariable (0x550024)
+  -> local save/load helper calls at 0x551894 / 0x5505ac
+
+GamePlayerFileSave
+  -> registered adapter at 0x54e954
+  -> GameManager::SaveGamePlayerFile (0x54ef2c)
+```
+
+The save/load/delete and variable operations are native script API targets too. Native xrefs include `user_saveEnvironment` (`0x2bf924`) and `application_saveCurrentUserEnvironment` (`0x2d0828`) to `GamePlayer::SaveEnvironment`; `user_loadEnvironment` (`0x2de3e4`) and `application_loadCurrentUserEnvironment` (`0x2d86ec`) to `LoadEnvironment`; `user_deleteEnvironment` (`0x372104`) to `DeleteEnvironment`; and user/current-user variable save/load wrappers in the `0x2de588`–`0x2df0f4` area. This confirms the script API-to-engine call path. It still does not prove that the opaque `S3DMain.smf` content invokes any particular script API.
+
+No direct call to `SetPlayerEnvironmentExistsCallback` or `SetPlayerEnvironmentFindCallback` was found in the native initialization call sequence. Their exported setters/adapters remain engine capabilities; their runtime registration in this game is **UNKNOWN**.
+
+### Persistent file format and filesystem calls
+
+**CONFIRMED — environment file creation:** `GameManager::SavePreBuildPlayerEnvironmentToFile` at `0x54eae8` constructs the path from `GetSaveDirectory(0)`, the supplied environment-name string, and literal `.sts` (`.rodata` VA `0x7db860`). The resulting formula is:
+
+```text
+GetSaveDirectory(0) + environmentName + ".sts"
+```
+
+This is the literal string-concatenation sequence in native code; whether the directory getter or the name supplies the path separator is not established by the symbol alone. The method calls `Compressor::CompressZLIB` at `0x54eba8`, `FileUtils::CreateDirectory` at `0x54ec5c`, and `FileUtils::SaveFileBuffer` at `0x54ecac`. It also calls `FileUtils::DeleteFile` at `0x54ec30` in the write path. Diagnostic strings at `0x7db868`, `0x7db898`, and `0x7db8c0` are the compression/write success/failure messages.
+
+`GameManager::SendGamePlayerEnvironment` builds an XML buffer first (`MessageBuilder::BuildGamePlayerEnvironmentSave_XML`, callsite `0x5509c0`), passes that buffer to the local save helper (`0x550a20`), and then has HTTP POST calls. Therefore the local `.sts` payload is **CONFIRMED to be the ZLIB-compressed output of the environment XML buffer**. Exact XML element schema and compression parameters are still unverified.
+
+**CONFIRMED — environment reading:** `LoadPlayerEnvironmentFromFile` at `0x54f0d8` references the same `.sts` literal at `0x54f140`, calls `FileUtils::LoadFileBuffer` at `0x54f1a0` and `0x54f21c`, then calls `Compressor::DecompressZLIB` at `0x54f2f4`. It parses XML (`XMLObject::CreateFromString`, callsite `0x54f828`) and converts XML values to engine variables. The string `Load local player environment from old location : %s.` at `0x7db938` confirms an old-location fallback/migration branch exists; the legacy path formula is **UNKNOWN**.
+
+**CONFIRMED — deletion:** `DeleteGamePlayerEnvironment` at `0x54ed14` gets save-directory selector 0 twice and calls `FileUtils::DeleteFile` at `0x54edf0` and `0x54ee9c`; it logs `Deleted local player environment %s.` (`0x7db8f0`). The fact that it attempts two deletes is confirmed. The exact two constructed names and whether both correspond to current/legacy storage are **UNKNOWN**.
+
+**CONFIRMED — generic player file callback:** `GamePlayerFileSave` at `0x54e954` tail-branches to `GameManager::SaveGamePlayerFile` at `0x54ef2c`. That helper gets save directory selector 0 (`0x54f040`), joins the supplied string, then calls `FileUtils::SaveFileBuffer` (`0x54f064`) and `CreateDirectory` (`0x54f0bc`). It does not append `.sts` in the traced function. Whether the shipped game invokes this callback or what filenames it passes are **UNKNOWN**.
+
+The functions call engine `FileUtils` abstractions with pool arguments; their exact pool enum values and the lower-level open flags/permissions were not resolved. The ELF imports include generic libc `fopen`, `fread`, `fwrite`, `mkdir`, `remove`, `open`, `read`, and `close`, but those imports alone do not prove which syscall flags are used by these save routines. No save-file mode bits or Android permission checks were established. Java's manifest includes legacy `WRITE_EXTERNAL_STORAGE`; the proposed app-specific external directory may have different permission behavior by Android version.
+
+### Storage organization and runtime status
+
+- **CONFIRMED:** Named environments map to individual `environmentName + ".sts"` files under save directory selector 0. No fixed numeric slot table or maximum slot count appears in the traced API; a title/UI may still impose one.
+- **INFERRED:** If the override is empty and the Kernel prefix is the Java home path, the default environment directory is `<Java home>/Saves/`. The field-to-Java-argument mapping and actual `SavePath`/`UserHomeRelative` values require runtime verification.
+- **UNKNOWN:** Actual installed-device directory, concrete environment names, exact second delete/legacy filenames, whether the game uses only environments or also generic `GamePlayerFileSave`, and filesystem permission flags.
+- **Runtime evidence:** A read-only `adb devices -l` check found a connected physical Android device, but it is not confirmed to be a clean test environment. No package inspection, installation, launch, or save-directory access was performed, so runtime state remains unknown and no existing save data was touched. The first sandboxed ADB attempt could not start its server; an approved read-only device-list check succeeded.
+
+A safe runtime check should use a fresh emulator or separate Android user with a clean install and no copied-in user saves. Snapshot app-private home and app-specific external directories before first launch; create a unique test save, repeat the snapshot, load it, then delete it and snapshot again. Capture native `GetSaveDirectory(0)`/setter arguments and `open`/`mkdir`/`remove` paths with debugger/instrumentation or an emulator filesystem trace. Keep the original APK immutable and preserve copies/hashes of each generated `.sts` file before testing load/delete.
+
+## Relocation patch-point assessment (no patch implemented)
+
+| Option | Assessment from current evidence |
+|---|---|
+| **A. Set the native save directory override** | **Best-supported point.** Every environment `.sts` save/load/delete and generic player-file helper uses `GetSaveDirectory(0)`. The exported `S3DClient_SetSaveDirectory(const char*)` routes to `SystemInfo::SetSaveDirectory(path, false)`. A future Java/native bridge can provide a path obtained from Android's app-specific external files API. Call timing should be after `OptionsManager::Load` applies `SavePath` and before any save operation; otherwise config may overwrite the override. Verify absolute-path normalization, trailing-separator behavior, and external path access at runtime first. |
+| **B. Change `engineSetDirectories(cache, home, pack)`** | **Less reliable as a standalone change.** The save resolver uses its own override and native Kernel fallback. Changing the home argument may affect config, resources, logs, and other engine paths, and `OptionsManager::Load` can set `SavePath` afterward. Only use this route if runtime tracing proves the Kernel fallback is the desired point and no override replaces it. |
+| **C. Separate import/export** | **Lowest risk to engine path behavior**, but it does not relocate live saves; it copies `.sts` data to/from another location and needs conflict handling. It preserves the compressed XML payload if files are copied byte-for-byte, but will not make the engine use the external copy automatically. |
+
+**INFERRED recommendation:** Use option A, wired after the configuration load, while leaving the `.sts` writer/reader untouched. This is the narrowest identified hook that preserves the engine's XML serialization and ZLIB compression. The exact insertion point and lifecycle safety are **not yet confirmed** because runtime initialization order and an Android device trace are unavailable. Do not implement until a fresh-save runtime trace confirms the resolver value, separator behavior, and first save timing.
