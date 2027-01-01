@@ -3,3 +3,6 @@
 
 jadx-out/
 decoded/
+
+*.idsig
+*.tar
