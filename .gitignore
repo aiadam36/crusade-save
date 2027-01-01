@@ -1,2 +1,5 @@
 *.apk
 *.geany
+
+jadx-out/
+decoded/
