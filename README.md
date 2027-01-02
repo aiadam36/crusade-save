@@ -14,3 +14,9 @@ You need:
 - [apktool](https://github.com/ibotpeaches/apktool)
 - [jadx](https://github.com/skylot/jadx)
 - [uber-apk-signer](https://github.com/patrickfav/uber-apk-signer)
+
+## License
+
+Original documentation and research contributions are licensed under [CC BY 4.0](LICENSE)
+
+Third-party materials, including game assets, screenshots, trademarks, and other copyrighted content, remain the property of their respective owners and are not relicensed by this project
