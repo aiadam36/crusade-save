@@ -1,7 +1,9 @@
-# crusade-save
-
 > [!IMPORTANT]
 > This repository got none of the game files, you bring your own
+
+# crusade-save
+
+Crusade of Destiny save data access project
 
 ## Docs
 
